@@ -15,11 +15,22 @@ class Ebml {
   static const docTypeReadVersion = 0x4285;
 
   static const segment = 0x18538067;
+  static const seekHead = 0x114D9B74;
+  static const seek = 0x4DBB;
+  static const seekId = 0x53AB;
+  static const seekPosition = 0x53AC;
   static const segmentInfo = 0x1549A966;
   static const timecodeScale = 0x2AD7B1;
   static const muxingApp = 0x4D80;
   static const writingApp = 0x5741;
   static const segmentDuration = 0x4489;
+
+  static const cues = 0x1C53BB6B;
+  static const cuePoint = 0xBB;
+  static const cueTime = 0xB3;
+  static const cueTrackPositions = 0xB7;
+  static const cueTrack = 0xF7;
+  static const cueClusterPosition = 0xF1;
 
   static const tracks = 0x1654AE6B;
   static const trackEntry = 0xAE;
@@ -143,6 +154,31 @@ class Ebml {
     result.setRange(0, idBytes.length, idBytes);
     result.setRange(idBytes.length, result.length, sizeBytes);
     return result;
+  }
+
+  /// Builds a container element header with an 8-byte VINT size.
+  static Uint8List containerHeader8(int id, int contentSize) {
+    final idBytes = encodeId(id);
+    final sizeBytes = Uint8List.fromList([
+      0x01,
+      (contentSize >> 48) & 0xFF,
+      (contentSize >> 40) & 0xFF,
+      (contentSize >> 32) & 0xFF,
+      (contentSize >> 24) & 0xFF,
+      (contentSize >> 16) & 0xFF,
+      (contentSize >> 8) & 0xFF,
+      contentSize & 0xFF,
+    ]);
+    final result = Uint8List(idBytes.length + sizeBytes.length);
+    result.setRange(0, idBytes.length, idBytes);
+    result.setRange(idBytes.length, result.length, sizeBytes);
+    return result;
+  }
+
+  /// Encodes an unsigned integer element with a fixed 8-byte payload.
+  static Uint8List uint64Element(int id, int value) {
+    final data = ByteData(8)..setUint64(0, value, Endian.big);
+    return element(id, Uint8List.view(data.buffer));
   }
 
   /// Encodes an unsigned integer element.

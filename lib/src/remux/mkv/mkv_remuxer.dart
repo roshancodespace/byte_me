@@ -18,7 +18,6 @@ import 'ts_demuxer.dart';
 /// Known limitations:
 /// - H.265/HEVC not yet supported (use [ConcatRemuxer] as fallback)
 /// - SRT subtitles (multiplexed as S_TEXT/UTF8)
-/// - No seeking index (Cues element) — playback works but seeking may be slow
 /// - Video resolution extracted from SPS is not implemented; some players
 ///   may not display resolution metadata
 class MkvRemuxer implements Remuxer {
@@ -73,9 +72,9 @@ class MkvRemuxer implements Remuxer {
       }
     }
 
-    // Phase 2: Write MKV
+    // Phase 2: Write MKV with SeekHead + Cues for reliable seeking
     final output = File(outputPath);
-    final sink = output.openWrite();
+    final clustersTmp = File('$outputPath.clusters.tmp');
 
     try {
       // Calculate estimated duration
@@ -97,25 +96,97 @@ class MkvRemuxer implements Remuxer {
           ? (maxPts - minPts).toDouble()
           : 0;
 
-      // EBML Header
-      sink.add(_buildEbmlHeader());
+      final ebmlHeader = _buildEbmlHeader();
+      final segmentInfo = _buildSegmentInfo(durationMs);
+      final tracks = _buildTracks(sps, pps, aacConfig, subtitleConfigs);
 
-      // Segment (unknown size — avoids seeking back to patch)
-      sink.add(Ebml.containerHeaderUnknown(Ebml.segment));
+      // Fixed-size SeekHead (3 entries with 8-byte positions) so offsets stay exact
+      final seekHeadLen = _buildSeekHead(0, 0, 0).length;
+      final infoPos = seekHeadLen;
+      final tracksPos = infoPos + segmentInfo.length;
+      final clustersStartPos = tracksPos + tracks.length;
 
-      // Segment Info
-      sink.add(_buildSegmentInfo(durationMs));
+      final cueEntries = <_CueEntry>[];
+      int clustersBytesWritten = 0;
+      final tmpSink = clustersTmp.openWrite();
+      try {
+        clustersBytesWritten = _writeClusters(
+          tmpSink,
+          allVideoFrames,
+          allAudioFrames,
+          parsedSubtitles,
+          clustersStartPos,
+          cueEntries,
+        );
+        await tmpSink.flush();
+      } finally {
+        await tmpSink.close();
+      }
 
-      // Tracks
-      sink.add(_buildTracks(sps, pps, aacConfig, subtitleConfigs));
+      final cuesPos = clustersStartPos + clustersBytesWritten;
+      final cues = _buildCues(cueEntries, allVideoFrames.isNotEmpty ? 1 : 2);
+      final segmentContentSize = cuesPos + cues.length;
+      final seekHead = _buildSeekHead(infoPos, tracksPos, cuesPos);
 
-      // Clusters
-      _writeClusters(sink, allVideoFrames, allAudioFrames, parsedSubtitles);
-
-      await sink.flush();
+      final sink = output.openWrite();
+      try {
+        sink.add(ebmlHeader);
+        sink.add(Ebml.containerHeader8(Ebml.segment, segmentContentSize));
+        sink.add(seekHead);
+        sink.add(segmentInfo);
+        sink.add(tracks);
+        await sink.addStream(clustersTmp.openRead());
+        sink.add(cues);
+        await sink.flush();
+      } finally {
+        await sink.close();
+      }
     } finally {
-      await sink.close();
+      if (clustersTmp.existsSync()) {
+        await clustersTmp.delete();
+      }
     }
+  }
+
+  static Uint8List _buildSeekHead(int infoPos, int tracksPos, int cuesPos) {
+    Uint8List seekEntry(int elementId, int position) {
+      return Ebml.element(
+        Ebml.seek,
+        _concat([
+          Ebml.element(Ebml.seekId, Ebml.encodeId(elementId)),
+          Ebml.uint64Element(Ebml.seekPosition, position),
+        ]),
+      );
+    }
+
+    return Ebml.element(
+      Ebml.seekHead,
+      _concat([
+        seekEntry(Ebml.segmentInfo, infoPos),
+        seekEntry(Ebml.tracks, tracksPos),
+        seekEntry(Ebml.cues, cuesPos),
+      ]),
+    );
+  }
+
+  static Uint8List _buildCues(List<_CueEntry> entries, int trackNumber) {
+    final points = <Uint8List>[];
+    for (final entry in entries) {
+      final trackPos = Ebml.element(
+        Ebml.cueTrackPositions,
+        _concat([
+          Ebml.uintElement(Ebml.cueTrack, trackNumber),
+          Ebml.uintElement(Ebml.cueClusterPosition, entry.segmentOffset),
+        ]),
+      );
+      points.add(
+        Ebml.element(
+          Ebml.cuePoint,
+          _concat([Ebml.uintElement(Ebml.cueTime, entry.timecodeMs), trackPos]),
+        ),
+      );
+    }
+    return Ebml.element(Ebml.cues, _concat(points));
   }
 
   static Uint8List _buildEbmlHeader() {
@@ -258,11 +329,14 @@ class MkvRemuxer implements Remuxer {
   }
 
   /// Writes clusters with SimpleBlocks. New cluster at each keyframe.
-  static void _writeClusters(
+  /// Returns total bytes written and populates [cueEntries] for each cluster.
+  static int _writeClusters(
     IOSink sink,
     List<EsFrame> videoFrames,
     List<EsFrame> audioFrames,
     Map<int, List<SubtitleFrame>> parsedSubtitles,
+    int clustersStartPos,
+    List<_CueEntry> cueEntries,
   ) {
     // 1. Calculate base PTS exclusively from video and audio frames
     // This removes the arbitrary MPEG-TS offset so they align with 0-based subtitles
@@ -331,19 +405,27 @@ class MkvRemuxer implements Remuxer {
       return a.index.compareTo(b.index);
     });
 
-    if (allFrames.isEmpty) return;
+    if (allFrames.isEmpty) return 0;
 
-    if (allFrames.isEmpty) return;
-
+    int bytesWritten = 0;
     int clusterTimecodeMs = 0;
+    bool clusterHasKeyframe = false;
     BytesBuilder? clusterContent;
 
     void flushCluster() {
       if (clusterContent == null) return;
       final content = clusterContent!.toBytes();
-      sink.add(Ebml.containerHeader(Ebml.cluster, content.length));
+      final header = Ebml.containerHeader(Ebml.cluster, content.length);
+      if (clusterHasKeyframe || videoFrames.isEmpty) {
+        cueEntries.add(
+          _CueEntry(clusterTimecodeMs, clustersStartPos + bytesWritten),
+        );
+      }
+      sink.add(header);
       sink.add(content);
+      bytesWritten += header.length + content.length;
       clusterContent = null;
+      clusterHasKeyframe = false;
     }
 
     for (final tagged in allFrames) {
@@ -359,10 +441,13 @@ class MkvRemuxer implements Remuxer {
       if (needNewCluster) {
         flushCluster();
         clusterTimecodeMs = frameMs > 0 ? frameMs : 0;
+        clusterHasKeyframe = tagged.isVideo && tagged.frame!.isKeyframe;
         clusterContent = BytesBuilder(copy: false);
         clusterContent!.add(
           Ebml.uintElement(Ebml.clusterTimecode, clusterTimecodeMs),
         );
+      } else if (tagged.isVideo && tagged.frame!.isKeyframe) {
+        clusterHasKeyframe = true;
       }
 
       // Block header: trackNum (VINT) + relative timecode (int16 BE) + flags
@@ -397,6 +482,7 @@ class MkvRemuxer implements Remuxer {
     }
 
     flushCluster();
+    return bytesWritten;
   }
 
   static Uint8List _concat(List<Uint8List> parts) {
@@ -412,6 +498,13 @@ class MkvRemuxer implements Remuxer {
     }
     return result;
   }
+}
+
+class _CueEntry {
+  final int timecodeMs;
+  final int segmentOffset;
+
+  _CueEntry(this.timecodeMs, this.segmentOffset);
 }
 
 class _TaggedFrame {
